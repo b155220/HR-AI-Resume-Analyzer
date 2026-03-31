@@ -1,0 +1,242 @@
+import asyncio
+import ollama
+import fitz  # PyMuPDF
+import os
+import pandas as pd
+from docx import Document
+import datetime
+from thefuzz import fuzz  # 【新增】模糊比對套件
+
+# ==========================================
+# ⚙️ 核心設定區 (HR AI 測試沙盒路徑)
+# ==========================================
+MODEL_NAME = "qwen3:8b"  
+
+RESUME_DIR = r"D:\重要HR報告\1.人員招募甄選資料\9999 HR AI測試沙盒\履歷資料"
+OUTPUT_DIR = r"D:\重要HR報告\1.人員招募甄選資料\9999 HR AI測試沙盒\履歷分析報告"
+JD_DIR = r"D:\重要HR報告\1.人員招募甄選資料\9999 HR AI測試沙盒\JD資料"
+JD_FILE = os.path.join(JD_DIR, "履歷職缺需求.xlsx")
+
+# 設定模糊比對的最低及格分數 (0~100)
+# 80 分代表「就算少打幾個字或符號不同，也能抓得到」
+FUZZY_THRESHOLD = 80  
+
+# ==========================================
+
+def load_jd_database():
+    """讀取 Excel，將 C 欄 (職缺名稱) 與 V 欄 (工作職責) 建立字典"""
+    print(f"[*] 正在載入 JD 記憶庫: {JD_FILE}")
+    jd_dict = {}
+    try:
+        df = pd.read_excel(JD_FILE, header=None)
+        
+        for index, row in df.iterrows():
+            raw_jd_name = str(row[2]).strip() if pd.notna(row[2]) else ""
+            jd_content = str(row[21]).strip() if pd.notna(row[21]) else ""
+            
+            display_jd_name = raw_jd_name.replace('\n', ' ').replace('\r', '').strip()
+            
+            if display_jd_name and display_jd_name.lower() != 'nan' and '職缺名稱' not in display_jd_name:
+                jd_dict[display_jd_name] = jd_content
+                
+        print(f"[*] 成功載入 {len(jd_dict)} 筆職缺定義！")
+        return jd_dict
+    except Exception as e:
+        print(f"[!] 讀取 JD Excel 失敗: {e}")
+        return None
+
+def extract_text_from_pdf(pdf_path):
+    """精準抽取 PDF 內的純文字"""
+    try:
+        text = ""
+        with fitz.open(pdf_path) as doc:
+            for page in doc:
+                text += page.get_text()
+        if len(text.strip()) < 50:
+            return None
+        return text
+    except Exception as e:
+        print(f"[!] 讀取 PDF 時發生錯誤: {e}")
+        return None
+
+async def analyze_resume(resume_filename, resume_content, target_jd_name, target_jd_content):
+    """呼叫 Qwen 模型進行比對分析 (STAR 與潛力評估版)"""
+    print(f"    -> 正在呼叫 {MODEL_NAME} 進行 AI 媒合分析 (導入 STAR 與潛力評估)...")
+    
+    prompt = f"""
+    你現在是一位具備豐富科技硬體業經驗的資深 HRBP 與招募高手。
+    請閱讀以下【候選人履歷內容】，並嚴格比對我公司內部的【目標職缺 JD】，產出一份專業的「初步任用評估報告」。
+    
+    【目標職缺】：{target_jd_name}
+    【目標職缺 JD 工作職責】：
+    {target_jd_content}
+    
+    【履歷來源檔案】：{resume_filename}
+    【履歷內容】：
+    {resume_content}
+
+    【報告要求】：
+    請嚴格按照以下三個段落結構輸出，使用繁體中文，語氣需客觀、專業、具備批判性思考。
+    
+    1. 候選人核心優勢與潛力評估
+       請先標明【應徵職務名稱】。接著，請使用 Markdown 表格格式輸出以下兩項分析：
+
+       【表一：硬實力與 JD 職責比對 (基於 STAR 原則)】
+       請將候選人的經歷跟「目標職缺 JD」逐一比較。評分標準必須嚴格遵守 STAR 原則（情境 Situation、任務 Task、行動 Action、結果 Result）：
+       - 1分：完全未提及相關經驗，或毫不相關。
+       - 2分：僅有空泛的職責描述或關鍵字，缺乏具體行動(Action)與結果(Result)。
+       - 3分：有提到具體行動(Action)，但缺乏明確的量化數據或最終結果(Result)佐證。
+       - 4分：具備完整的行動(Action)與結果(Result)，且與 JD 高度相關。
+       - 5分：完美符合 STAR 原則，有清晰的專案情境挑戰、具體行動，且結果具備強大的量化數據支持。
+       (表格欄位：「JD工作職責」、「履歷中的 STAR 佐證描述」、「評分(1-5分)」)
+
+       【表二：軟實力與潛力指標評估】
+       請從履歷中挖掘候選人的潛力，評估以下四個維度（若履歷中有專案管理或敏捷相關經驗，請特別留意）：
+       a. 問題解決能力 (Problem Solving)
+       b. 跨部門溝通與協調 (Cross-functional Collaboration)
+       c. 學習敏銳度與適應力 (Adaptability & Learning Agility)
+       d. 邏輯架構與抗壓性 (Logical Thinking & Resilience)
+       (表格欄位：「潛力指標」、「履歷對應行為證據」、「評分(1-5分)」)
+
+       【總結與面試推薦判定】：
+       請計算上述兩張表格的「平均總分」（硬實力與軟實力合併計算）。
+       判定標準嚴格如下：
+       - 平均 3.8 分以上：【極力推薦面試】 (高度吻合，具備即戰力)
+       - 平均 3.0 ~ 3.7 分：【條件性推薦】 (符合基本門檻，需在面試中重點驗證 STAR 缺失的部分)
+       - 平均低於 3.0 分：【不推薦面試】 (證據不足或經歷嚴重不符)
+       請給出最終判定結果，並附上簡短的總結理由。
+
+    2. 潛在風險與職涯盲點
+       以 HR 的敏銳度，嚴格掃描履歷並具體指出是否有以下狀況：
+       - 穩定度與轉換頻率：單一工作任期是否低於 1.5 年？
+       - 經歷斷層：工作與工作中間的空窗期是否達到 3 個月以上？
+       - 描述灌水疑慮：有哪些技能或專案經歷看起來過於浮誇，但在表一的 STAR 評估中卻拿不到高分？這屬於需要特別留意的 Red Flags。
+
+    3. 建議面試提問方向
+       針對上述 STAR 評分較低（2或3分）的項目，以及潛力評估的盲區，列出 3~5 個適合在第一關面試時深入探討的「行為式面試題(BEI)」。
+       問題必須緊扣「目標職缺 JD 的實際工作情境」，迫使候選人給出明確的 STAR 回答。
+    """
+    
+    response = ollama.generate(model=MODEL_NAME, prompt=prompt)
+    return response['response']
+
+def save_to_word(resume_filename, target_jd_name, report_content):
+    """將報告儲存為包含表格的 Word 檔"""
+    doc = Document()
+    doc.add_heading('候選人履歷初步評估報告 (HRBP 視角)', 0)
+    
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    doc.add_paragraph(f"評估時間：{today_str}")
+    doc.add_paragraph(f"履歷檔案：{resume_filename}")
+    doc.add_paragraph(f"比對職缺：{target_jd_name}\n")
+    
+    current_table = None
+    
+    for line in report_content.split('\n'):
+        if line.strip().count('|') >= 2:
+            clean_line = line.strip()
+            if clean_line.startswith('|'): clean_line = clean_line[1:]
+            if clean_line.endswith('|'): clean_line = clean_line[:-1]
+            
+            cells = [c.strip() for c in clean_line.split('|')]
+            if all(c.replace('-', '').replace(':', '').strip() == '' for c in cells):
+                continue
+                
+            if current_table is None:
+                current_table = doc.add_table(rows=1, cols=len(cells))
+                current_table.style = 'Table Grid'
+                row_cells = current_table.rows[0].cells
+                for i, text in enumerate(cells):
+                    if i < len(row_cells): row_cells[i].text = text
+            else:
+                row_cells = current_table.add_row().cells
+                for i, text in enumerate(cells):
+                    if i < len(row_cells): row_cells[i].text = text
+        else:
+            current_table = None
+            if line.strip(): 
+                doc.add_paragraph(line.strip())
+    
+    import re
+    base_name = os.path.splitext(resume_filename)[0]
+    safe_base_name = re.sub(r'[\\/*?:"<>|]', "", base_name)
+    filename = f"MatchReport_{safe_base_name}.docx"
+    save_path = os.path.join(OUTPUT_DIR, filename)
+    
+    doc.save(save_path)
+    print(f"    [*] 報告已成功儲存至：{save_path}")
+
+async def main():
+    os.makedirs(RESUME_DIR, exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(JD_DIR, exist_ok=True)
+
+    print("\n" + "="*50)
+    print("🚀 啟動 HR AI 批次履歷分析引擎 (搭載 模糊比對 演算法)")
+    print("="*50)
+
+    # 1. 載入 JD 資料庫
+    jd_dict = load_jd_database()
+    if not jd_dict:
+        print("[!] 無法繼續執行，請檢查 JD Excel 檔案是否正確放置。")
+        return
+
+    # 2. 掃描履歷資料夾
+    resume_files = [f for f in os.listdir(RESUME_DIR) if f.lower().endswith('.pdf')]
+    if not resume_files:
+        print(f"[!] 在 {RESUME_DIR} 找不到任何 PDF 履歷檔案。")
+        return
+        
+    print(f"[*] 共發現 {len(resume_files)} 份履歷準備分析...\n")
+
+    # 3. 批次處理每一份履歷
+    for filename in resume_files:
+        print("-" * 40)
+        print(f"▶ 正在處理: {filename}")
+        
+        best_score = 0
+        target_jd_name = None
+        target_jd_content = None
+        
+        # 【關鍵升級】：模糊比對邏輯
+        # 為了避免大小寫與空白干擾，我們先轉小寫並把空白拿掉再來算分數
+        clean_filename = filename.lower().replace(" ", "")
+        
+        for jd_name in jd_dict.keys():
+            clean_jd = jd_name.lower().replace(" ", "")
+            
+            # partial_ratio 會尋找 JD 字串是否「高度相似」於檔名中的某個片段
+            score = fuzz.partial_ratio(clean_jd, clean_filename)
+            
+            # 找出分數最高的那一個 JD
+            if score > best_score:
+                best_score = score
+                target_jd_name = jd_name
+                target_jd_content = jd_dict[jd_name]
+                
+        # 判斷最高分是否有達到我們設定的及格線 (80分)
+        if best_score >= FUZZY_THRESHOLD:
+            print(f"    [*] 成功配對 JD: {target_jd_name} (信心指數: {best_score}%)")
+        else:
+            print(f"    [!] 跳過：找不到夠相似的 JD。")
+            print(f"        👉 最接近的 JD 是 '{target_jd_name}'，但相似度只有 {best_score}%")
+            continue
+        
+        # 讀取 PDF
+        pdf_path = os.path.join(RESUME_DIR, filename)
+        resume_text = extract_text_from_pdf(pdf_path)
+        
+        if not resume_text:
+            print(f"    [!] 跳過：無法抽取履歷文字。")
+            continue
+            
+        # 進行分析並產出報告
+        final_report = await analyze_resume(filename, resume_text, target_jd_name, target_jd_content)
+        save_to_word(filename, target_jd_name, final_report)
+
+    print("\n" + "="*50)
+    print("✅ 所有履歷處理完畢！")
+    print("="*50)
+
+if __name__ == "__main__":
+    asyncio.run(main())
